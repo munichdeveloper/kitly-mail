@@ -51,6 +51,10 @@ public class Email {
     @Column(columnDefinition = "TEXT")
     private String errorMessage;
 
+    /** Provider that sent the email (or failed last), e.g. SMTP2GO or BREVO. */
+    @Column(length = 50)
+    private String provider;
+
     @Column(nullable = false)
     private LocalDateTime createdAt;
 

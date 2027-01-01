@@ -1,32 +1,33 @@
 package com.kitly.mail.provider.brevo;
 
 import com.kitly.mail.model.Email;
+import com.kitly.mail.service.MailFailureClassifier;
 import com.kitly.mail.service.MailProvider;
 import com.kitly.mail.service.MailProviderException;
+import com.kitly.mail.service.MailProviderException.Reason;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-@Service
-@ConditionalOnProperty(name = "mail.provider", havingValue = "brevo")
 @Slf4j
 public class BrevoMailProvider implements MailProvider {
 
     private final WebClient webClient;
-    private final String apiKey;
+    private final Duration timeout;
 
-    public BrevoMailProvider(@Value("${brevo.api.key}") String apiKey,
-                             @Value("${brevo.api.url:https://api.brevo.com/v3}") String apiUrl) {
-        this.apiKey = apiKey;
+    public BrevoMailProvider(String apiKey, String apiUrl) {
+        this(apiKey, apiUrl, Duration.ofSeconds(30));
+    }
+
+    public BrevoMailProvider(String apiKey, String apiUrl, Duration timeout) {
+        this.timeout = timeout;
         this.webClient = WebClient.builder()
                 .baseUrl(apiUrl)
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
@@ -46,20 +47,29 @@ public class BrevoMailProvider implements MailProvider {
                     .bodyValue(request)
                     .retrieve()
                     .bodyToMono(BrevoResponse.class)
-                    .block();
+                    .block(timeout);
 
             if (response != null && response.getMessageId() != null) {
                 log.info("Email sent successfully via BREVO. Message ID: {}", response.getMessageId());
                 return response.getMessageId();
             } else {
-                throw new MailProviderException("No message ID received from BREVO");
+                throw new MailProviderException("No message ID received from BREVO", Reason.UNKNOWN);
             }
+        } catch (MailProviderException e) {
+            throw e;
         } catch (WebClientResponseException e) {
-            log.error("Error sending email via BREVO: {}", e.getResponseBodyAsString(), e);
-            throw new MailProviderException("BREVO API error: " + e.getMessage(), e);
+            int status = e.getStatusCode().value();
+            String body = MailFailureClassifier.maskEmails(e.getResponseBodyAsString());
+            Reason reason = MailFailureClassifier.classifyText(body);
+            if (reason == null || status == 429 || status >= 500) {
+                reason = MailFailureClassifier.classifyStatus(status);
+            }
+            log.error("Error sending email via BREVO [{}]: HTTP {} {}", reason, status, body);
+            throw new MailProviderException("BREVO API error: HTTP " + status + ", " + body, reason, e);
         } catch (Exception e) {
-            log.error("Unexpected error sending email via BREVO", e);
-            throw new MailProviderException("Unexpected error: " + e.getMessage(), e);
+            log.error("BREVO not reachable or no answer: {}", e.getMessage());
+            throw new MailProviderException("BREVO not reachable: " + MailFailureClassifier.maskEmails(e.getMessage()),
+                    Reason.PROVIDER_UNAVAILABLE, e);
         }
     }
 

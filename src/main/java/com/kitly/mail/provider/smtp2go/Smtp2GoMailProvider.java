@@ -1,32 +1,39 @@
 package com.kitly.mail.provider.smtp2go;
 
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import com.kitly.mail.model.Email;
+import com.kitly.mail.service.MailFailureClassifier;
 import com.kitly.mail.service.MailProvider;
 import com.kitly.mail.service.MailProviderException;
+import com.kitly.mail.service.MailProviderException.Reason;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-@Service
-@ConditionalOnProperty(name = "mail.provider", havingValue = "smtp2go")
 @Slf4j
 public class Smtp2GoMailProvider implements MailProvider {
 
-    private final WebClient webClient;
-    private final String apiKey;
+    private static final ObjectMapper MAPPER = JsonMapper.builder().build();
 
-    public Smtp2GoMailProvider(@Value("${smtp2go.api.key}") String apiKey,
-                               @Value("${smtp2go.api.url:https://api.smtp2go.com/v3}") String apiUrl) {
-        this.apiKey = apiKey;
+    private final WebClient webClient;
+    private final Duration timeout;
+
+    public Smtp2GoMailProvider(String apiKey, String apiUrl) {
+        this(apiKey, apiUrl, Duration.ofSeconds(30));
+    }
+
+    public Smtp2GoMailProvider(String apiKey, String apiUrl, Duration timeout) {
+        this.timeout = timeout;
         this.webClient = WebClient.builder()
                 .baseUrl(apiUrl)
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
@@ -39,68 +46,149 @@ public class Smtp2GoMailProvider implements MailProvider {
         // Validate that at least one content type is provided
         if ((email.getHtmlContent() == null || email.getHtmlContent().isEmpty()) &&
             (email.getTextContent() == null || email.getTextContent().isEmpty())) {
-            throw new MailProviderException("Email must have either HTML or text content");
+            throw new MailProviderException("Email must have either HTML or text content", Reason.INVALID_REQUEST);
         }
 
+        Smtp2GoResponse response;
         try {
             log.info("Sending email via SMTP2GO to: {}", email.getToEmail());
-
-            Map<String, Object> request = buildSmtp2GoRequest(email);
-
-            Smtp2GoResponse response = webClient.post()
+            response = webClient.post()
                     .uri("/email/send")
-                    .bodyValue(request)
+                    .bodyValue(buildSmtp2GoRequest(email))
                     .retrieve()
                     .bodyToMono(Smtp2GoResponse.class)
-                    .block();
-
-            if (response != null && response.getData() != null 
-                    && Boolean.TRUE.equals(response.getData().getSucceeded())) {
-                String messageId = response.getData().getMessageId();
-                if (messageId == null) {
-                    messageId = response.getRequestId();
-                }
-                if (messageId == null) {
-                    messageId = "UNKNOWN";
-                }
-                log.info("Email sent successfully via SMTP2GO. Message ID: {}", messageId);
-                return messageId;
-            } else {
-                throw new MailProviderException("No success status received from SMTP2GO or send failed");
-            }
+                    .block(timeout);
         } catch (WebClientResponseException e) {
-            log.error("Error sending email via SMTP2GO: {}", e.getResponseBodyAsString(), e);
-            throw new MailProviderException("SMTP2GO API error: " + e.getMessage(), e);
+            throw httpError(e);
         } catch (Exception e) {
-            log.error("Unexpected error sending email via SMTP2GO", e);
-            throw new MailProviderException("Unexpected error: " + e.getMessage(), e);
+            log.error("SMTP2GO not reachable or no answer: {}", e.getMessage());
+            throw new MailProviderException("SMTP2GO not reachable: " + MailFailureClassifier.maskEmails(e.getMessage()),
+                    Reason.PROVIDER_UNAVAILABLE, e);
         }
+        return evaluate(response);
+    }
+
+    /** Decides whether SMTP2GO accepted the email, based on an HTTP 200 answer. */
+    String evaluate(Smtp2GoResponse response) throws MailProviderException {
+        if (response == null) {
+            throw failure("SMTP2GO returned an empty answer (missing: request_id, data)", null, Reason.UNKNOWN);
+        }
+        String requestId = response.getRequestId();
+        Smtp2GoResponse.ResponseData data = response.getData();
+        if (data == null) {
+            throw failure("SMTP2GO answer without data (missing: data)", requestId, Reason.UNKNOWN);
+        }
+
+        boolean hasCounts = present(data.getSucceeded()) || present(data.getFailed()) || present(data.getFailures());
+        String id = firstNonBlank(data.getEmailId(), data.getMessageId(), requestId);
+
+        if (!hasCounts) {
+            if (data.getEmailId() != null && !data.getEmailId().isBlank()) {
+                // fastaccept answer: accepted, delivered in the background
+                log.info("Email accepted by SMTP2GO (fastaccept). Email ID: {}", data.getEmailId());
+                return data.getEmailId();
+            }
+            throw failure("SMTP2GO send failed: answer without result (missing: succeeded, failed, failures, email_id)",
+                    requestId, Reason.UNKNOWN);
+        }
+
+        if (isPositive(data.getSucceeded())) {
+            String messageId = id != null ? id : "UNKNOWN";
+            log.info("Email sent successfully via SMTP2GO. Message ID: {}", messageId);
+            return messageId;
+        }
+
+        List<String> reasons = failureTexts(data.getFailures());
+        String joined = String.join("; ", reasons);
+        Reason reason = MailFailureClassifier.classifyText(joined);
+        String text = "SMTP2GO rejected the email (send failed)"
+                + (reasons.isEmpty() ? ", no reason given" : ": " + joined);
+        throw failure(text, requestId, reason != null ? reason : Reason.UNKNOWN);
+    }
+
+    private MailProviderException httpError(WebClientResponseException e) {
+        int status = e.getStatusCode().value();
+        String requestId = null;
+        String detail = null;
+        try {
+            Smtp2GoResponse body = MAPPER.readValue(e.getResponseBodyAsString(), Smtp2GoResponse.class);
+            requestId = body.getRequestId();
+            if (body.getData() != null) {
+                List<String> parts = new ArrayList<>();
+                if (body.getData().getErrorCode() != null) parts.add(body.getData().getErrorCode());
+                if (body.getData().getError() != null) parts.add(body.getData().getError());
+                parts.addAll(failureTexts(body.getData().getFailures()));
+                detail = String.join(": ", parts);
+            }
+        } catch (Exception ignored) {
+            // body is not SMTP2GO JSON, fall back to the raw text
+        }
+        if (detail == null || detail.isBlank()) {
+            String raw = e.getResponseBodyAsString();
+            detail = raw.length() > 300 ? raw.substring(0, 300) : raw;
+        }
+        Reason reason = MailFailureClassifier.classifyText(detail);
+        if (reason == null || status == 429 || status >= 500) {
+            reason = MailFailureClassifier.classifyStatus(status);
+        }
+        return failure("SMTP2GO API error: HTTP " + status + (detail.isBlank() ? "" : ", " + detail), requestId, reason);
+    }
+
+    private MailProviderException failure(String text, String requestId, Reason reason) {
+        String message = MailFailureClassifier.maskEmails(text)
+                + (requestId != null ? " (request_id=" + requestId + ")" : "");
+        log.error("Failed to send email via SMTP2GO [{}]: {}", reason, message);
+        return new MailProviderException(message, reason);
+    }
+
+    private static List<String> failureTexts(JsonNode failures) {
+        List<String> out = new ArrayList<>();
+        if (failures == null || failures.isNull()) {
+            return out;
+        }
+        if (failures.isArray()) {
+            failures.forEach(f -> out.add(f.isString() ? f.asString() : f.toString()));
+        } else {
+            out.add(failures.isString() ? failures.asString() : failures.toString());
+        }
+        return out;
+    }
+
+    private static boolean present(JsonNode node) {
+        return node != null && !node.isNull() && !node.isMissingNode();
+    }
+
+    private static boolean isPositive(JsonNode node) {
+        if (!present(node)) return false;
+        if (node.isBoolean()) return node.asBoolean();
+        if (node.isNumber()) return node.asInt() > 0;
+        return false;
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) return v;
+        }
+        return null;
     }
 
     private Map<String, Object> buildSmtp2GoRequest(Email email) {
         Map<String, Object> request = new HashMap<>();
 
         // Sender with name and email in format "Name <email>"
-        String sender = formatEmailAddress(email.getFromName(), email.getFromEmail());
-        request.put("sender", sender);
+        request.put("sender", formatEmailAddress(email.getFromName(), email.getFromEmail()));
 
         // Recipient with name and email in format "Name <email>"
-        String recipient = formatEmailAddress(email.getToName(), email.getToEmail());
-        request.put("to", List.of(recipient));
+        request.put("to", List.of(formatEmailAddress(email.getToName(), email.getToEmail())));
 
-        // Subject
         request.put("subject", email.getSubject());
 
-        // HTML content (if present)
         if (email.getHtmlContent() != null && !email.getHtmlContent().isEmpty()) {
             request.put("html_body", email.getHtmlContent());
         }
-
-        // Text content (if present)
         if (email.getTextContent() != null && !email.getTextContent().isEmpty()) {
             request.put("text_body", email.getTextContent());
         }
-
         return request;
     }
 
