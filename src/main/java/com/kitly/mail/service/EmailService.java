@@ -28,8 +28,9 @@ public class EmailService {
     }
 
     /**
-     * Sends via the primary provider. If it is unavailable or its quota is used up, the same email is sent
-     * once via the fallback provider. Rejected recipients or invalid requests never go to the fallback.
+     * Sends via the primary provider. If it certainly did not accept the email because it is unavailable or its
+     * quota is used up, the same email is sent once via the fallback provider. Rejected recipients, invalid
+     * requests and unclear outcomes never go to the fallback.
      */
     @Transactional
     public Email sendEmail(Email email) throws MailProviderException {
@@ -73,11 +74,12 @@ public class EmailService {
 
     private MailProviderException markFailed(Email email, MailProvider provider, MailProviderException error,
                                              String message) {
-        email.setStatus(Email.EmailStatus.FAILED);
+        email.setStatus(error.getReason() == MailProviderException.Reason.OUTCOME_UNCLEAR
+                ? Email.EmailStatus.UNCLEAR : Email.EmailStatus.FAILED);
         email.setProvider(provider.getProviderName());
         email.setErrorMessage(message);
         emailRepository.save(email);
-        log.error("Failed to send email. ID: {}: {}", email.getId(), message);
+        log.error("Email not confirmed as sent. ID: {}, status {}: {}", email.getId(), email.getStatus(), message);
         return error;
     }
 

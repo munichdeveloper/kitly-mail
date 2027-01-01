@@ -5,6 +5,7 @@ import com.kitly.mail.service.MailProviderException;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
+import okhttp3.mockwebserver.SocketPolicy;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -252,14 +253,14 @@ class Smtp2GoMailProviderTest {
     }
 
     @Test
-    void serverErrorMeansProviderUnavailable() {
+    void serverErrorIsUnclear() {
         mockWebServer.enqueue(new MockResponse().setResponseCode(503).setBody("Service Unavailable"));
 
         assertThatThrownBy(() -> smtp2GoMailProvider.sendEmail(createTestEmail()))
                 .isInstanceOf(MailProviderException.class)
                 .hasMessageContaining("HTTP 503")
                 .satisfies(e -> assertThat(((MailProviderException) e).getReason())
-                        .isEqualTo(Reason.PROVIDER_UNAVAILABLE));
+                        .isEqualTo(Reason.OUTCOME_UNCLEAR));
     }
 
     @Test
@@ -290,7 +291,7 @@ class Smtp2GoMailProviderTest {
     }
 
     @Test
-    void timeoutMeansProviderUnavailable() {
+    void timeoutIsUnclear() {
         Smtp2GoMailProvider slowProvider = new Smtp2GoMailProvider("test-api-key",
                 mockWebServer.url("/").toString(), Duration.ofMillis(200));
         mockWebServer.enqueue(new MockResponse()
@@ -301,7 +302,39 @@ class Smtp2GoMailProviderTest {
         assertThatThrownBy(() -> slowProvider.sendEmail(createTestEmail()))
                 .isInstanceOf(MailProviderException.class)
                 .satisfies(e -> assertThat(((MailProviderException) e).getReason())
-                        .isEqualTo(Reason.PROVIDER_UNAVAILABLE));
+                        .isEqualTo(Reason.OUTCOME_UNCLEAR));
+    }
+
+    @Test
+    void lostAnswerIsUnclearAndSentOnlyOnce() {
+        mockWebServer.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST));
+        mockWebServer.enqueue(new MockResponse().setBody("{\"data\":{\"succeeded\":1}}")
+                .addHeader("Content-Type", "application/json"));
+
+        assertReason(smtp2GoMailProvider, Reason.OUTCOME_UNCLEAR);
+        assertThat(mockWebServer.getRequestCount()).isEqualTo(1);
+    }
+
+    @Test
+    void unreadableAnswerIsUnclear() {
+        mockWebServer.enqueue(new MockResponse().setBody("{\"request_id\":")
+                .addHeader("Content-Type", "application/json"));
+
+        assertReason(smtp2GoMailProvider, Reason.OUTCOME_UNCLEAR);
+    }
+
+    @Test
+    void refusedConnectionMeansProviderUnavailable() throws IOException {
+        String url = mockWebServer.url("/").toString();
+        mockWebServer.shutdown();
+
+        assertReason(new Smtp2GoMailProvider("test-api-key", url), Reason.PROVIDER_UNAVAILABLE);
+    }
+
+    private void assertReason(Smtp2GoMailProvider provider, Reason expected) {
+        assertThatThrownBy(() -> provider.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class)
+                .satisfies(e -> assertThat(((MailProviderException) e).getReason()).isEqualTo(expected));
     }
 
     private Email createTestEmail() {

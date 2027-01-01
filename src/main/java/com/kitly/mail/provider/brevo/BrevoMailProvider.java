@@ -1,6 +1,7 @@
 package com.kitly.mail.provider.brevo;
 
 import com.kitly.mail.model.Email;
+import com.kitly.mail.provider.ProviderHttp;
 import com.kitly.mail.service.MailFailureClassifier;
 import com.kitly.mail.service.MailProvider;
 import com.kitly.mail.service.MailProviderException;
@@ -30,6 +31,7 @@ public class BrevoMailProvider implements MailProvider {
         this.timeout = timeout;
         this.webClient = WebClient.builder()
                 .baseUrl(apiUrl)
+                .clientConnector(ProviderHttp.connector(timeout))
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .defaultHeader("api-key", apiKey)
                 .build();
@@ -38,7 +40,7 @@ public class BrevoMailProvider implements MailProvider {
     @Override
     public String sendEmail(Email email) throws MailProviderException {
         try {
-            log.info("Sending email via BREVO to: {}", email.getToEmail());
+            log.info("Sending email via BREVO to: {}", MailFailureClassifier.maskEmails(email.getToEmail()));
 
             Map<String, Object> request = buildBrevoRequest(email);
 
@@ -53,7 +55,7 @@ public class BrevoMailProvider implements MailProvider {
                 log.info("Email sent successfully via BREVO. Message ID: {}", response.getMessageId());
                 return response.getMessageId();
             } else {
-                throw new MailProviderException("No message ID received from BREVO", Reason.UNKNOWN);
+                throw new MailProviderException("No message ID received from BREVO", Reason.OUTCOME_UNCLEAR);
             }
         } catch (MailProviderException e) {
             throw e;
@@ -67,9 +69,12 @@ public class BrevoMailProvider implements MailProvider {
             log.error("Error sending email via BREVO [{}]: HTTP {} {}", reason, status, body);
             throw new MailProviderException("BREVO API error: HTTP " + status + ", " + body, reason, e);
         } catch (Exception e) {
-            log.error("BREVO not reachable or no answer: {}", e.getMessage());
-            throw new MailProviderException("BREVO not reachable: " + MailFailureClassifier.maskEmails(e.getMessage()),
-                    Reason.PROVIDER_UNAVAILABLE, e);
+            Reason reason = MailFailureClassifier.classifyException(e);
+            String message = (reason == Reason.OUTCOME_UNCLEAR
+                    ? "BREVO gave no usable answer, the email may have been accepted: "
+                    : "BREVO not reachable: ") + MailFailureClassifier.maskEmails(e.getMessage());
+            log.error("Error sending email via BREVO [{}]: {}", reason, message);
+            throw new MailProviderException(message, reason, e);
         }
     }
 

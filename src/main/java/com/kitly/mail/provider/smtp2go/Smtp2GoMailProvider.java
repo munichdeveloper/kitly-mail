@@ -4,6 +4,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 import com.kitly.mail.model.Email;
+import com.kitly.mail.provider.ProviderHttp;
 import com.kitly.mail.service.MailFailureClassifier;
 import com.kitly.mail.service.MailProvider;
 import com.kitly.mail.service.MailProviderException;
@@ -36,6 +37,7 @@ public class Smtp2GoMailProvider implements MailProvider {
         this.timeout = timeout;
         this.webClient = WebClient.builder()
                 .baseUrl(apiUrl)
+                .clientConnector(ProviderHttp.connector(timeout))
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .defaultHeader("X-Smtp2go-Api-Key", apiKey)
                 .build();
@@ -51,7 +53,7 @@ public class Smtp2GoMailProvider implements MailProvider {
 
         Smtp2GoResponse response;
         try {
-            log.info("Sending email via SMTP2GO to: {}", email.getToEmail());
+            log.info("Sending email via SMTP2GO to: {}", MailFailureClassifier.maskEmails(email.getToEmail()));
             response = webClient.post()
                     .uri("/email/send")
                     .bodyValue(buildSmtp2GoRequest(email))
@@ -61,9 +63,12 @@ public class Smtp2GoMailProvider implements MailProvider {
         } catch (WebClientResponseException e) {
             throw httpError(e);
         } catch (Exception e) {
-            log.error("SMTP2GO not reachable or no answer: {}", e.getMessage());
-            throw new MailProviderException("SMTP2GO not reachable: " + MailFailureClassifier.maskEmails(e.getMessage()),
-                    Reason.PROVIDER_UNAVAILABLE, e);
+            Reason reason = MailFailureClassifier.classifyException(e);
+            String message = (reason == Reason.OUTCOME_UNCLEAR
+                    ? "SMTP2GO gave no usable answer, the email may have been accepted: "
+                    : "SMTP2GO not reachable: ") + MailFailureClassifier.maskEmails(e.getMessage());
+            log.error("Error sending email via SMTP2GO [{}]: {}", reason, message);
+            throw new MailProviderException(message, reason, e);
         }
         return evaluate(response);
     }
@@ -71,12 +76,12 @@ public class Smtp2GoMailProvider implements MailProvider {
     /** Decides whether SMTP2GO accepted the email, based on an HTTP 200 answer. */
     String evaluate(Smtp2GoResponse response) throws MailProviderException {
         if (response == null) {
-            throw failure("SMTP2GO returned an empty answer (missing: request_id, data)", null, Reason.UNKNOWN);
+            throw failure("SMTP2GO returned an empty answer (missing: request_id, data)", null, Reason.OUTCOME_UNCLEAR);
         }
         String requestId = response.getRequestId();
         Smtp2GoResponse.ResponseData data = response.getData();
         if (data == null) {
-            throw failure("SMTP2GO answer without data (missing: data)", requestId, Reason.UNKNOWN);
+            throw failure("SMTP2GO answer without data (missing: data)", requestId, Reason.OUTCOME_UNCLEAR);
         }
 
         boolean hasCounts = present(data.getSucceeded()) || present(data.getFailed()) || present(data.getFailures());
@@ -89,7 +94,7 @@ public class Smtp2GoMailProvider implements MailProvider {
                 return data.getEmailId();
             }
             throw failure("SMTP2GO send failed: answer without result (missing: succeeded, failed, failures, email_id)",
-                    requestId, Reason.UNKNOWN);
+                    requestId, Reason.OUTCOME_UNCLEAR);
         }
 
         if (isPositive(data.getSucceeded())) {

@@ -2,6 +2,7 @@ package com.kitly.mail.controller;
 
 import com.kitly.mail.model.Email;
 import com.kitly.mail.service.EmailService;
+import com.kitly.mail.service.MailFailureClassifier;
 import com.kitly.mail.service.MailProviderException;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -23,7 +24,7 @@ public class EmailController {
 
     @PostMapping
     public ResponseEntity<EmailResponse> sendEmail(@Valid @RequestBody EmailRequest request) {
-        log.info("Received request to send email to: {}", request.getToEmail());
+        log.info("Received request to send email to: {}", MailFailureClassifier.maskEmails(request.getToEmail()));
 
         Email email = Email.builder()
                 .fromEmail(request.getFromEmail())
@@ -41,7 +42,9 @@ public class EmailController {
                     .body(EmailResponse.fromEmail(sentEmail));
         } catch (MailProviderException e) {
             log.error("Failed to send email: {}", e.getMessage());
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            // 504: the provider may have accepted the email, callers must not resend blindly
+            return ResponseEntity.status(e.getReason() == MailProviderException.Reason.OUTCOME_UNCLEAR
+                    ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
     }
 

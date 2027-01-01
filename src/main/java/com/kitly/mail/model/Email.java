@@ -72,6 +72,8 @@ public class Email {
     public enum EmailStatus {
         PENDING,
         SENT,
-        FAILED
+        FAILED,
+        /** The provider may have accepted the email. Check with the provider before sending it again. */
+        UNCLEAR
     }
 }
