@@ -1,5 +1,8 @@
 package com.kitly.mail.service;
 
+import javax.net.ssl.SSLHandshakeException;
+import java.net.ConnectException;
+import java.net.UnknownHostException;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
@@ -47,7 +50,11 @@ public final class MailFailureClassifier {
 
     /** Classifies an HTTP error status of a provider API. */
     public static MailProviderException.Reason classifyStatus(int status) {
-        if (status == 429 || status >= 500 || status == 401 || status == 403) {
+        if (status >= 500) {
+            // the provider may have queued the email before it failed
+            return MailProviderException.Reason.OUTCOME_UNCLEAR;
+        }
+        if (status == 429 || status == 401 || status == 403) {
             return MailProviderException.Reason.PROVIDER_UNAVAILABLE;
         }
         if (status == 402) {
@@ -57,6 +64,20 @@ public final class MailFailureClassifier {
             return MailProviderException.Reason.INVALID_REQUEST;
         }
         return MailProviderException.Reason.UNKNOWN;
+    }
+
+    /**
+     * Classifies an exception without an HTTP error status. Only a connection that was never established proves
+     * that the provider did not get the email; anything else (timeout, lost or unreadable answer) is unclear.
+     */
+    public static MailProviderException.Reason classifyException(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            if (t instanceof ConnectException || t instanceof UnknownHostException
+                    || t instanceof SSLHandshakeException) {
+                return MailProviderException.Reason.PROVIDER_UNAVAILABLE;
+            }
+        }
+        return MailProviderException.Reason.OUTCOME_UNCLEAR;
     }
 
     private static boolean containsAny(String text, String... needles) {

@@ -99,11 +99,14 @@ app:
 ### Fallback provider
 
 Set `MAIL_FALLBACK_PROVIDER` (e.g. `brevo`, together with `BREVO_API_KEY`) to send an email once via a second
-provider when the primary one (`MAIL_PROVIDER`) fails. The fallback is used only when the primary provider is
-unavailable (network error, timeout after `MAIL_TIMEOUT`, default `30s`, HTTP 5xx/429, refused key or account)
-or its quota is used up. Rejected recipients and invalid requests are never retried elsewhere.
+provider when the primary one (`MAIL_PROVIDER`) fails. The fallback is used only when the primary provider
+certainly did not accept the email: no connection, HTTP 429, refused key or account, or its quota is used up. Rejected recipients and invalid requests are never retried elsewhere.
 The column `emails.provider` shows which provider sent the email; after a fallback, `error_message` keeps the
 reason of the primary provider. Leave `MAIL_FALLBACK_PROVIDER` empty to disable the fallback.
+
+If the outcome is unclear (no answer within `MAIL_TIMEOUT`, default `30s`, connection lost after the request, HTTP 5xx,
+unreadable answer), the provider may have accepted the email. It is not sent again: the status is `UNCLEAR` instead
+of `FAILED`, and `POST /api/emails` answers 504 instead of 500. Check with the provider before sending it again.
 
 Failure reasons from SMTP2GO (`data.failures`, `request_id`) are written to the log and to `error_message`,
 with the local part of email addresses masked (`***@domain`).
