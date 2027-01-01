@@ -96,6 +96,18 @@ app:
     password: ${APP_PASSWORD:admin}
 ```
 
+### Fallback provider
+
+Set `MAIL_FALLBACK_PROVIDER` (e.g. `brevo`, together with `BREVO_API_KEY`) to send an email once via a second
+provider when the primary one (`MAIL_PROVIDER`) fails. The fallback is used only when the primary provider is
+unavailable (network error, timeout after `MAIL_TIMEOUT`, default `30s`, HTTP 5xx/429, refused key or account)
+or its quota is used up. Rejected recipients and invalid requests are never retried elsewhere.
+The column `emails.provider` shows which provider sent the email; after a fallback, `error_message` keeps the
+reason of the primary provider. Leave `MAIL_FALLBACK_PROVIDER` empty to disable the fallback.
+
+Failure reasons from SMTP2GO (`data.failures`, `request_id`) are written to the log and to `error_message`,
+with the local part of email addresses masked (`***@domain`).
+
 ### Running the Application
 
 Set environment variables:

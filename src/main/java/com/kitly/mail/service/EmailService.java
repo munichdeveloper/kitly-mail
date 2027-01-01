@@ -2,8 +2,8 @@ package com.kitly.mail.service;
 
 import com.kitly.mail.model.Email;
 import com.kitly.mail.repository.EmailRepository;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -11,32 +11,74 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class EmailService {
 
     private final EmailRepository emailRepository;
-    private final MailProvider mailProvider;
+    private final MailProviderChain providers;
 
+    @Autowired
+    public EmailService(EmailRepository emailRepository, MailProviderChain providers) {
+        this.emailRepository = emailRepository;
+        this.providers = providers;
+    }
+
+    public EmailService(EmailRepository emailRepository, MailProvider mailProvider) {
+        this(emailRepository, MailProviderChain.of(mailProvider));
+    }
+
+    /**
+     * Sends via the primary provider. If it is unavailable or its quota is used up, the same email is sent
+     * once via the fallback provider. Rejected recipients or invalid requests never go to the fallback.
+     */
     @Transactional
     public Email sendEmail(Email email) throws MailProviderException {
         email.setStatus(Email.EmailStatus.PENDING);
         email = emailRepository.save(email);
 
+        MailProvider primary = providers.primary();
         try {
-            String externalId = mailProvider.sendEmail(email);
-            email.setExternalId(externalId);
-            email.setStatus(Email.EmailStatus.SENT);
-            email.setSentAt(LocalDateTime.now());
-            log.info("Email sent successfully. ID: {}, External ID: {}", email.getId(), externalId);
-            return emailRepository.save(email);
-        } catch (MailProviderException e) {
-            email.setStatus(Email.EmailStatus.FAILED);
-            email.setErrorMessage(e.getMessage());
-            emailRepository.save(email);
-            log.error("Failed to send email. ID: {}", email.getId(), e);
-            throw e;
+            return markSent(email, primary, primary.sendEmail(email), null);
+        } catch (MailProviderException primaryError) {
+            MailProvider fallback = providers.fallback();
+            if (fallback == null || !primaryError.getReason().allowsFallback()) {
+                throw markFailed(email, primary, primaryError, primaryError.getMessage());
+            }
+
+            log.warn("{} failed for email ID {} [{}], switching to fallback {}",
+                    primary.getProviderName(), email.getId(), primaryError.getReason(), fallback.getProviderName());
+            String primaryNote = primary.getProviderName() + " [" + primaryError.getReason() + "]: "
+                    + primaryError.getMessage();
+            try {
+                return markSent(email, fallback, fallback.sendEmail(email),
+                        "Sent via fallback " + fallback.getProviderName() + " after " + primaryNote);
+            } catch (MailProviderException fallbackError) {
+                throw markFailed(email, fallback, fallbackError, primaryNote + " | "
+                        + fallback.getProviderName() + " [" + fallbackError.getReason() + "]: "
+                        + fallbackError.getMessage());
+            }
         }
+    }
+
+    private Email markSent(Email email, MailProvider provider, String externalId, String note) {
+        email.setExternalId(externalId);
+        email.setProvider(provider.getProviderName());
+        email.setStatus(Email.EmailStatus.SENT);
+        email.setSentAt(LocalDateTime.now());
+        email.setErrorMessage(note);
+        log.info("Email sent successfully via {}. ID: {}, External ID: {}",
+                provider.getProviderName(), email.getId(), externalId);
+        return emailRepository.save(email);
+    }
+
+    private MailProviderException markFailed(Email email, MailProvider provider, MailProviderException error,
+                                             String message) {
+        email.setStatus(Email.EmailStatus.FAILED);
+        email.setProvider(provider.getProviderName());
+        email.setErrorMessage(message);
+        emailRepository.save(email);
+        log.error("Failed to send email. ID: {}: {}", email.getId(), message);
+        return error;
     }
 
     public Email getEmailById(Long id) {

@@ -10,6 +10,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+
+import com.kitly.mail.service.MailProviderException.Reason;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -181,6 +185,123 @@ class Smtp2GoMailProviderTest {
         assertThat(requestBody).contains("Sender Name <sender@example.com>");
         // Verify recipient includes name and email in "Name <email>" format
         assertThat(requestBody).contains("Recipient Name <recipient@example.com>");
+    }
+
+    @Test
+    void rejectedEmailReportsRequestIdAndMaskedReasons() {
+        mockWebServer.enqueue(new MockResponse()
+                .setBody("{\"request_id\":\"req-42\",\"data\":{\"succeeded\":0,\"failed\":1," +
+                        "\"failures\":[\"552 Your monthly email allowance is exhausted (max.mustermann@beispiel.de)\"]}}")
+                .addHeader("Content-Type", "application/json"));
+
+        assertThatThrownBy(() -> smtp2GoMailProvider.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class)
+                .hasMessageContaining("req-42")
+                .hasMessageContaining("monthly email allowance is exhausted")
+                .hasMessageContaining("***@beispiel.de")
+                .satisfies(e -> {
+                    assertThat(e.getMessage()).doesNotContain("max.mustermann");
+                    assertThat(e.getMessage()).doesNotContain("<h1>");
+                    assertThat(((MailProviderException) e).getReason()).isEqualTo(Reason.QUOTA_EXCEEDED);
+                });
+    }
+
+    @Test
+    void rejectedRecipientIsNotAFallbackCase() {
+        mockWebServer.enqueue(new MockResponse()
+                .setBody("{\"request_id\":\"req-43\",\"data\":{\"succeeded\":0,\"failed\":1," +
+                        "\"failures\":[\"550 unroutable domain: beispiel.invalid\"]}}")
+                .addHeader("Content-Type", "application/json"));
+
+        assertThatThrownBy(() -> smtp2GoMailProvider.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class)
+                .hasMessageContaining("unroutable domain")
+                .satisfies(e -> assertThat(((MailProviderException) e).getReason())
+                        .isEqualTo(Reason.RECIPIENT_REJECTED));
+    }
+
+    @Test
+    void fastAcceptAnswerWithOnlyEmailIdCountsAsAccepted() throws Exception {
+        mockWebServer.enqueue(new MockResponse()
+                .setBody("{\"request_id\":\"req-44\",\"data\":{\"email_id\":\"1qXyZ-abc\"}}")
+                .addHeader("Content-Type", "application/json"));
+
+        assertThat(smtp2GoMailProvider.sendEmail(createTestEmail())).isEqualTo("1qXyZ-abc");
+    }
+
+    @Test
+    void answerWithoutResultAndIdNamesMissingFields() {
+        mockWebServer.enqueue(new MockResponse()
+                .setBody("{\"request_id\":\"req-45\",\"data\":{}}")
+                .addHeader("Content-Type", "application/json"));
+
+        assertThatThrownBy(() -> smtp2GoMailProvider.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class)
+                .hasMessageContaining("missing: succeeded, failed, failures, email_id")
+                .hasMessageContaining("req-45");
+    }
+
+    @Test
+    void emailIdIsPreferredOverMessageIdAndRequestId() throws Exception {
+        mockWebServer.enqueue(new MockResponse()
+                .setBody("{\"request_id\":\"req-46\",\"data\":{\"succeeded\":1,\"failed\":0," +
+                        "\"failures\":[],\"email_id\":\"eid-1\",\"message_id\":\"mid-1\"}}")
+                .addHeader("Content-Type", "application/json"));
+
+        assertThat(smtp2GoMailProvider.sendEmail(createTestEmail())).isEqualTo("eid-1");
+    }
+
+    @Test
+    void serverErrorMeansProviderUnavailable() {
+        mockWebServer.enqueue(new MockResponse().setResponseCode(503).setBody("Service Unavailable"));
+
+        assertThatThrownBy(() -> smtp2GoMailProvider.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class)
+                .hasMessageContaining("HTTP 503")
+                .satisfies(e -> assertThat(((MailProviderException) e).getReason())
+                        .isEqualTo(Reason.PROVIDER_UNAVAILABLE));
+    }
+
+    @Test
+    void tooManyRequestsMeansProviderUnavailable() {
+        mockWebServer.enqueue(new MockResponse().setResponseCode(429)
+                .setBody("{\"request_id\":\"req-47\",\"data\":{\"error\":\"Rate limit exceeded\"}}")
+                .addHeader("Content-Type", "application/json"));
+
+        assertThatThrownBy(() -> smtp2GoMailProvider.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class)
+                .hasMessageContaining("req-47")
+                .satisfies(e -> assertThat(((MailProviderException) e).getReason())
+                        .isEqualTo(Reason.PROVIDER_UNAVAILABLE));
+    }
+
+    @Test
+    void badRequestIsInvalidRequest() {
+        mockWebServer.enqueue(new MockResponse().setResponseCode(400)
+                .setBody("{\"request_id\":\"req-48\",\"data\":{\"error_code\":\"E_ApiResponseCodes.NON_VALIDATING_IN_PAYLOAD\"," +
+                        "\"error\":\"payload does not match\"}}")
+                .addHeader("Content-Type", "application/json"));
+
+        assertThatThrownBy(() -> smtp2GoMailProvider.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class)
+                .hasMessageContaining("NON_VALIDATING_IN_PAYLOAD")
+                .satisfies(e -> assertThat(((MailProviderException) e).getReason())
+                        .isEqualTo(Reason.INVALID_REQUEST));
+    }
+
+    @Test
+    void timeoutMeansProviderUnavailable() {
+        Smtp2GoMailProvider slowProvider = new Smtp2GoMailProvider("test-api-key",
+                mockWebServer.url("/").toString(), Duration.ofMillis(200));
+        mockWebServer.enqueue(new MockResponse()
+                .setBody("{\"request_id\":\"late\",\"data\":{\"succeeded\":1}}")
+                .addHeader("Content-Type", "application/json")
+                .setHeadersDelay(2, TimeUnit.SECONDS));
+
+        assertThatThrownBy(() -> slowProvider.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class)
+                .satisfies(e -> assertThat(((MailProviderException) e).getReason())
+                        .isEqualTo(Reason.PROVIDER_UNAVAILABLE));
     }
 
     private Email createTestEmail() {

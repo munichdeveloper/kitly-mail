@@ -2,7 +2,6 @@ package com.kitly.mail.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kitly.mail.config.TestSecurityConfig;
-import com.kitly.mail.filter.ApiKeyAuthFilter;
 import com.kitly.mail.model.Email;
 import com.kitly.mail.service.EmailService;
 import com.kitly.mail.service.MailProviderException;
@@ -49,9 +48,6 @@ class EmailControllerTest {
 
     @MockitoBean
     private EmailService emailService;
-
-    @MockitoBean
-    private ApiKeyAuthFilter apiKeyAuthFilter;
 
     @Test
     void testSendEmail() throws Exception {

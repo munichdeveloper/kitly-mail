@@ -23,6 +23,7 @@ public class EmailResponse {
     private String status;
     private String externalId;
     private String errorMessage;
+    private String provider;
     private LocalDateTime createdAt;
     private LocalDateTime sentAt;
 
@@ -37,6 +38,7 @@ public class EmailResponse {
                 .status(email.getStatus().name())
                 .externalId(email.getExternalId())
                 .errorMessage(email.getErrorMessage())
+                .provider(email.getProvider())
                 .createdAt(email.getCreatedAt())
                 .sentAt(email.getSentAt())
                 .build();

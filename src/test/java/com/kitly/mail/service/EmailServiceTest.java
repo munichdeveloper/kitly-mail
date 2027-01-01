@@ -35,6 +35,79 @@ class EmailServiceTest {
     }
 
     @Test
+    void fallsBackWhenPrimaryIsOutOfQuota() throws MailProviderException {
+        MailProvider brevo = mock(MailProvider.class);
+        when(mailProvider.getProviderName()).thenReturn("SMTP2GO");
+        when(brevo.getProviderName()).thenReturn("BREVO");
+        when(mailProvider.sendEmail(any(Email.class))).thenThrow(new MailProviderException(
+                "allowance exhausted", MailProviderException.Reason.QUOTA_EXCEEDED));
+        when(brevo.sendEmail(any(Email.class))).thenReturn("brevo-id");
+        when(emailRepository.save(any(Email.class))).thenAnswer(i -> i.getArgument(0));
+        EmailService service = new EmailService(emailRepository, new MailProviderChain(mailProvider, brevo));
+
+        Email result = service.sendEmail(createTestEmail());
+
+        assertThat(result.getStatus()).isEqualTo(Email.EmailStatus.SENT);
+        assertThat(result.getExternalId()).isEqualTo("brevo-id");
+        assertThat(result.getProvider()).isEqualTo("BREVO");
+        assertThat(result.getErrorMessage()).contains("SMTP2GO").contains("allowance exhausted");
+    }
+
+    @Test
+    void fallsBackWhenPrimaryIsUnavailable() throws MailProviderException {
+        MailProvider brevo = mock(MailProvider.class);
+        when(mailProvider.getProviderName()).thenReturn("SMTP2GO");
+        when(brevo.getProviderName()).thenReturn("BREVO");
+        when(mailProvider.sendEmail(any(Email.class))).thenThrow(new MailProviderException(
+                "HTTP 503", MailProviderException.Reason.PROVIDER_UNAVAILABLE));
+        when(brevo.sendEmail(any(Email.class))).thenReturn("brevo-id");
+        when(emailRepository.save(any(Email.class))).thenAnswer(i -> i.getArgument(0));
+        EmailService service = new EmailService(emailRepository, new MailProviderChain(mailProvider, brevo));
+
+        assertThat(service.sendEmail(createTestEmail()).getProvider()).isEqualTo("BREVO");
+    }
+
+    @Test
+    void doesNotFallBackWhenRecipientIsRejected() throws MailProviderException {
+        MailProvider brevo = mock(MailProvider.class);
+        when(mailProvider.getProviderName()).thenReturn("SMTP2GO");
+        when(mailProvider.sendEmail(any(Email.class))).thenThrow(new MailProviderException(
+                "unroutable domain", MailProviderException.Reason.RECIPIENT_REJECTED));
+        ArgumentCaptor<Email> captor = ArgumentCaptor.forClass(Email.class);
+        when(emailRepository.save(captor.capture())).thenAnswer(i -> i.getArgument(0));
+        EmailService service = new EmailService(emailRepository, new MailProviderChain(mailProvider, brevo));
+
+        assertThatThrownBy(() -> service.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class)
+                .hasMessage("unroutable domain");
+        verify(brevo, never()).sendEmail(any(Email.class));
+        Email saved = captor.getValue();
+        assertThat(saved.getStatus()).isEqualTo(Email.EmailStatus.FAILED);
+        assertThat(saved.getProvider()).isEqualTo("SMTP2GO");
+    }
+
+    @Test
+    void recordsBothErrorsWhenFallbackFailsToo() throws MailProviderException {
+        MailProvider brevo = mock(MailProvider.class);
+        when(mailProvider.getProviderName()).thenReturn("SMTP2GO");
+        when(brevo.getProviderName()).thenReturn("BREVO");
+        when(mailProvider.sendEmail(any(Email.class))).thenThrow(new MailProviderException(
+                "HTTP 503", MailProviderException.Reason.PROVIDER_UNAVAILABLE));
+        when(brevo.sendEmail(any(Email.class))).thenThrow(new MailProviderException(
+                "HTTP 401", MailProviderException.Reason.PROVIDER_UNAVAILABLE));
+        ArgumentCaptor<Email> captor = ArgumentCaptor.forClass(Email.class);
+        when(emailRepository.save(captor.capture())).thenAnswer(i -> i.getArgument(0));
+        EmailService service = new EmailService(emailRepository, new MailProviderChain(mailProvider, brevo));
+
+        assertThatThrownBy(() -> service.sendEmail(createTestEmail()))
+                .isInstanceOf(MailProviderException.class);
+        Email saved = captor.getValue();
+        assertThat(saved.getStatus()).isEqualTo(Email.EmailStatus.FAILED);
+        assertThat(saved.getErrorMessage()).contains("SMTP2GO").contains("HTTP 503")
+                .contains("BREVO").contains("HTTP 401");
+    }
+
+    @Test
     void testSendEmailSuccess() throws MailProviderException {
         Email email = createTestEmail();
         when(mailProvider.sendEmail(any(Email.class))).thenReturn("external-id-123");

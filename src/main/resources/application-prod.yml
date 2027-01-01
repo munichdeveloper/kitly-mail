@@ -30,6 +30,9 @@ spring:
 # Mail provider configuration
 mail:
   provider: ${MAIL_PROVIDER:smtp2go}
+  # Optional second provider, used when the primary one is unavailable or out of quota (e.g. brevo)
+  fallback-provider: ${MAIL_FALLBACK_PROVIDER:}
+  timeout: ${MAIL_TIMEOUT:30s}
 
 # SMTP2GO configuration
 smtp2go:
